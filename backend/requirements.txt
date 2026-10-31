@@ -1,0 +1,15 @@
+fastapi==0.115.2
+uvicorn[standard]==0.30.6
+sqlalchemy==2.0.55
+alembic==1.14.0
+psycopg[binary]==3.2.13
+redis==5.3.0
+pydantic==2.14.2
+python-dotenv==1.1.0
+pytest==8.3.4
+httpx==0.28.1
+qdrant-client==1.20.0
+pypdf==6.21.4
+python-docx==1.2.0
+PyJWT==2.9.0
+python-multipart==0.0.20
