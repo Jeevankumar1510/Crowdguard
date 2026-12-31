@@ -13,6 +13,7 @@ def test_site_resilience_board_returns_site_summary() -> None:
     assert payload["title"]
     assert isinstance(payload["metrics"], list)
     assert isinstance(payload["items"], list)
-    assert len(payload["metrics"]) >= 3
-    assert len(payload["items"]) >= 2
-    assert payload["items"][0]["site"]
+    assert payload["status"] == "available"
+    assert payload["metrics"][0]["value"] == "1"
+    assert payload["items"][0]["site"] == "Test site"
+    assert payload["items"][0]["coverage"] == 92

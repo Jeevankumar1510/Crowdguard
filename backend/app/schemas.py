@@ -19,8 +19,8 @@ class CameraSummary(BaseModel):
     name: str
     site: str
     status: str
-    occupancy: int
-    health_score: int
+    occupancy: int | None
+    health_score: int | None
 
 
 class IncidentSummary(BaseModel):
@@ -33,12 +33,12 @@ class IncidentSummary(BaseModel):
 
 
 class OverviewResponse(BaseModel):
-    active_cameras: int = Field(default=5)
-    total_groups: int = Field(default=134)
-    average_density: float = Field(default=0.61)
-    queue_time_minutes: int = Field(default=12)
-    open_incidents: int = Field(default=2)
-    camera_health: int = Field(default=96)
+    active_cameras: int = Field(default=0)
+    total_groups: int | None = None
+    average_density: float | None = None
+    queue_time_minutes: int | None = None
+    open_incidents: int = Field(default=0)
+    camera_health: int | None = None
     cameras: list[CameraSummary] = []
     incidents: list[IncidentSummary] = []
 
@@ -106,7 +106,18 @@ class IncidentCreateRequest(BaseModel):
     severity: str = "medium"
     status: str = "new"
     source: str = "vision"
-    site: str = "Terminal A"
+    site: str = "Unspecified"
+
+
+class CameraCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    site: str = Field(min_length=1, max_length=128)
+
+
+class CameraTelemetryUpdate(BaseModel):
+    status: str = Field(min_length=1, max_length=32)
+    occupancy: int | None = Field(ge=0)
+    health_score: int | None = Field(ge=0, le=100)
 
 
 class IncidentUpdateRequest(BaseModel):
@@ -120,7 +131,7 @@ class IncidentRecord(BaseModel):
     severity: str
     status: str
     source: str
-    site: str = "Terminal A"
+    site: str = "Unspecified"
     created_at: str
     notes: str | None = None
 
@@ -217,7 +228,7 @@ class ResponseAuditItem(BaseModel):
     status: str
     owner: str
     detail: str
-    confidence: float
+    confidence: float | None
 
 
 class ResponseAuditBoard(BaseModel):
@@ -241,7 +252,7 @@ class SiteResilienceItem(BaseModel):
     risk_level: str
     status: str
     owner: str
-    coverage: int
+    coverage: int | None
     detail: str
 
 
@@ -268,7 +279,7 @@ class IncidentDrilldownEntry(BaseModel):
     status: str
     owner: str
     evidence: list[str] = []
-    confidence: float
+    confidence: float | None
 
 
 class IncidentDrilldownBoard(BaseModel):
@@ -318,7 +329,7 @@ class ResourceAllocationItem(BaseModel):
     unit: str
     owner: str
     assigned_count: int
-    coverage: int
+    coverage: int | None
     status: str
     summary: str
 
@@ -391,7 +402,7 @@ class OperationalReadinessItem(BaseModel):
     area: str
     owner: str
     readiness: str
-    coverage: int
+    coverage: int | None
     status: str
     summary: str
 

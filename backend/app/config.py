@@ -28,6 +28,8 @@ class Settings:
     environment: str = os.getenv("APP_ENV", "development")
     database_url: str = os.getenv("DATABASE_URL", _default_database_url())
     redis_url: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    qdrant_url: str = os.getenv("QDRANT_URL", "http://localhost:6333")
+    embedding_model: str = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
     secret_key: str = os.getenv("SECRET_KEY") or _DEVELOPMENT_SECRET
     jwt_secret_key: str = _JWT_SECRET_DEFAULT
     jwt_algorithm: str = os.getenv("JWT_ALGORITHM", "HS256")

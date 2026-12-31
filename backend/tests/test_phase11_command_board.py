@@ -12,7 +12,7 @@ def test_command_board_returns_metrics_and_statuses() -> None:
     payload = response.json()
     assert isinstance(payload["metrics"], list)
     assert isinstance(payload["statuses"], list)
-    assert len(payload["metrics"]) >= 2
-    assert len(payload["statuses"]) >= 2
-    assert payload["metrics"][0]["label"]
-    assert payload["statuses"][0]["title"]
+    assert len(payload["metrics"]) == 3
+    assert payload["metrics"][0]["label"] == "Open incidents"
+    assert int(payload["metrics"][0]["value"]) >= 1
+    assert any(status["id"].startswith("incident-") for status in payload["statuses"])

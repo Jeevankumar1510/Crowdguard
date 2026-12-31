@@ -34,9 +34,14 @@ def test_protected_api_requires_login_and_sets_http_only_cookie() -> None:
     object.__setattr__(settings, "require_auth", True)
     try:
         with TestClient(app) as client:
-            denied = client.get("/api/v1/cameras")
+            denied = client.get(
+                "/api/v1/cameras",
+                headers={"Origin": "http://localhost:3000"},
+            )
             assert denied.status_code == 401
             assert denied.headers["x-frame-options"] == "DENY"
+            assert denied.headers["access-control-allow-origin"] == "http://localhost:3000"
+            assert denied.headers["access-control-allow-credentials"] == "true"
 
             login = client.post(
                 "/api/v1/auth/login",

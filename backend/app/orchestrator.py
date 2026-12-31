@@ -3,7 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.rag import build_rag_index, seed_default_knowledge
+from app.rag import HybridRAGIndex, build_rag_index, seed_default_knowledge
 
 
 class IncidentWorkflowRequest(BaseModel):
@@ -71,18 +71,23 @@ def _build_recommendation(route: str, risk_level: str) -> str:
     return "Continue monitoring the area and keep a watch on occupancy and motion trends until the next review window."
 
 
-def _fetch_policy_guidance(query: str | None) -> list[str]:
+def _fetch_policy_guidance(query: str | None, knowledge_index: HybridRAGIndex | None = None) -> list[str]:
     if not query:
         return ["Policy guidance is ready for manual review at the site operations desk."]
 
-    rag = seed_default_knowledge(build_rag_index())
+    rag = knowledge_index or build_rag_index()
+    rag.initialize()
+    seed_default_knowledge(rag)
     matches = rag.retrieve(query, limit=2)
     if not matches:
         return ["Fallback policy guidance is available from the local CrowdGuard safety briefings."]
     return [f"{result.document_name}: {result.excerpt.strip()}" for result in matches]
 
 
-def run_incident_workflow(request: IncidentWorkflowRequest) -> IncidentWorkflowResponse:
+def run_incident_workflow(
+    request: IncidentWorkflowRequest,
+    knowledge_index: HybridRAGIndex | None = None,
+) -> IncidentWorkflowResponse:
     threat_values = _normalise_threats(request.active_threats)
     risk_score = _risk_score(request)
     route = _route_for_risk(risk_score)
@@ -99,7 +104,7 @@ def run_incident_workflow(request: IncidentWorkflowRequest) -> IncidentWorkflowR
     else:
         evidence.append("No active threat detector flags were reported in the incoming signal set.")
 
-    policy_guidance = _fetch_policy_guidance(request.knowledge_query)
+    policy_guidance = _fetch_policy_guidance(request.knowledge_query, knowledge_index)
     evidence.extend(policy_guidance[:2])
 
     summary = (

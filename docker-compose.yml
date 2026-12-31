@@ -17,7 +17,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
+    command: ["redis-server", "--save", "60", "1", "--appendonly", "yes", "--appendfsync", "everysec", "--loglevel", "warning"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -25,6 +25,13 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.4
+    volumes:
+      - qdrant_data:/qdrant/storage
+    ports:
+      - "127.0.0.1:6333:6333"
 
   backend:
     build:
@@ -39,6 +46,8 @@ services:
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
       DATABASE_URL: postgresql+psycopg://crowdguard:${POSTGRES_PASSWORD}@postgres:5432/crowdguard
       REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
       ADMIN_USERNAME: ${ADMIN_USERNAME:?Set ADMIN_USERNAME in .env}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set a strong ADMIN_PASSWORD in .env}
@@ -55,12 +64,45 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      qdrant:
+        condition: service_started
     command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 10
+
+  video-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      AUTO_CREATE_SCHEMA: "false"
+      REQUIRE_AUTH: "true"
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set a random JWT_SECRET_KEY of at least 32 characters in .env}
+      DATABASE_URL: postgresql+psycopg://crowdguard:${POSTGRES_PASSWORD}@postgres:5432/crowdguard
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      YOLO_MODEL_PATH: ${YOLO_MODEL_PATH:-}
+      BYTETRACK_MODEL_NAME: ${BYTETRACK_MODEL_NAME:-bytetrack.yaml}
+      CROWDGUARD_ALLOW_STUB_DETECTION: "false"
+      FIRE_SMOKE_MODEL_PATH: ${FIRE_SMOKE_MODEL_PATH:-}
+      WEAPON_DETECTOR_MODEL_PATH: ${WEAPON_DETECTOR_MODEL_PATH:-}
+    volumes:
+      - video_uploads:/app/uploads
+      - ./models:/models:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    command: ["python", "-m", "app.worker"]
 
   frontend:
     build:
@@ -80,4 +122,5 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  qdrant_data:
   video_uploads:

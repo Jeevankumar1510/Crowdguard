@@ -13,6 +13,6 @@ def test_shift_handoff_returns_handoffs() -> None:
     assert payload["title"]
     assert isinstance(payload["metrics"], list)
     assert isinstance(payload["items"], list)
-    assert len(payload["metrics"]) >= 3
-    assert len(payload["items"]) >= 2
-    assert payload["items"][0]["mode"]
+    assert payload["status"] == "not_configured"
+    assert payload["metrics"] == []
+    assert payload["items"] == []

@@ -13,7 +13,8 @@ def test_resource_allocation_board_returns_data() -> None:
     assert payload["title"]
     assert isinstance(payload["metrics"], list)
     assert isinstance(payload["items"], list)
-    assert len(payload["items"]) >= 2
+    assert payload["status"] == "available"
+    assert any(item["unit"] == "Test team" for item in payload["items"])
 
 
 def test_compliance_board_returns_data() -> None:
@@ -24,7 +25,8 @@ def test_compliance_board_returns_data() -> None:
     assert payload["title"]
     assert isinstance(payload["metrics"], list)
     assert isinstance(payload["items"], list)
-    assert payload["items"][0]["area"]
+    assert payload["status"] == "not_configured"
+    assert payload["items"] == []
 
 
 def test_executive_summary_board_returns_data() -> None:
@@ -35,4 +37,5 @@ def test_executive_summary_board_returns_data() -> None:
     assert payload["title"]
     assert isinstance(payload["metrics"], list)
     assert isinstance(payload["alerts"], list)
-    assert payload["alerts"][0]["title"]
+    assert payload["status"] == "available"
+    assert any(alert["title"] == "Persisted source test" for alert in payload["alerts"])

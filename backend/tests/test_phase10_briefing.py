@@ -11,7 +11,8 @@ def test_operations_briefing_returns_control_summary() -> None:
     assert response.status_code == 200
     payload = response.json()
     assert payload["title"]
-    assert payload["status"] in {"active", "monitoring", "idle"}
-    assert payload["risk_level"] in {"low", "medium", "high"}
-    assert len(payload["recommendations"]) >= 2
-    assert len(payload["checklist"]) >= 2
+    assert payload["status"] == "monitoring"
+    assert payload["risk_level"] == "unknown"
+    assert "open incident" in payload["summary"]
+    assert payload["recommendations"] == []
+    assert payload["checklist"] == []

@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.rag import build_rag_index
 
 client = TestClient(app)
 
@@ -26,3 +27,12 @@ def test_knowledge_upload_endpoint_indexes_text() -> None:
     payload = response.json()
     assert payload["status"] == "indexed"
     assert payload["chunks_ingested"] >= 1
+
+
+def test_persisted_chunks_rebuild_vector_index() -> None:
+    index = build_rag_index()
+    index.initialize()
+    results = index.retrieve("crowd density threshold", limit=3)
+
+    assert results
+    assert any(result.document_name == "crowdguard_operations_manual.txt" for result in results)

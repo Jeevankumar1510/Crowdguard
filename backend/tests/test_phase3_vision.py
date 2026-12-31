@@ -22,12 +22,13 @@ def test_camera_health_endpoint_returns_metrics() -> None:
     assert response.status_code == 200
     payload = response.json()
     assert len(payload) >= 1
-    assert payload[0]["stream_available"] in {True, False}
+    assert payload[0]["stream_available"] is False
+    assert "No live stream telemetry" in payload[0]["notes"]
 
 
 def test_analytics_endpoint_returns_crowd_summary() -> None:
     response = client.get("/api/v1/analytics/crowd")
     assert response.status_code == 200
     payload = response.json()
-    assert payload["current_visible_people"] > 0
-    assert payload["processing_mode"] in {"synthetic", "live"}
+    assert payload["current_visible_people"] == 0
+    assert payload["processing_mode"] == "unavailable"

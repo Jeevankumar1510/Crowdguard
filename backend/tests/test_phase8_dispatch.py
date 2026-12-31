@@ -5,16 +5,16 @@ from app.main import app
 client = TestClient(app)
 
 
-def test_dispatch_plan_returns_response_actions() -> None:
+def test_dispatch_plan_returns_persisted_actions() -> None:
     response = client.get("/api/v1/operations/dispatch-plan")
 
     assert response.status_code == 200
     payload = response.json()
     assert isinstance(payload, list)
-    assert len(payload) >= 2
-    assert payload[0]["team"]
-    assert payload[0]["task"]
-    assert payload[0]["eta_minutes"] > 0
+    assert all(
+        {"id", "team", "task", "priority", "eta_minutes", "status", "channel", "summary"} <= item.keys()
+        for item in payload
+    )
 
 
 def test_dispatch_create_endpoint_accepts_custom_actions() -> None:

@@ -12,6 +12,5 @@ def test_response_playbook_returns_steps() -> None:
     payload = response.json()
     assert payload["title"]
     assert isinstance(payload["items"], list)
-    assert len(payload["items"]) >= 2
-    assert payload["items"][0]["title"]
-    assert payload["items"][0]["steps"][0]["name"]
+    assert payload["status"] == "not_configured"
+    assert payload["items"] == []

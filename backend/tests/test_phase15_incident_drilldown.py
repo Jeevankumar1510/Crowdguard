@@ -13,6 +13,7 @@ def test_incident_drilldown_board_returns_event_details() -> None:
     assert payload["title"]
     assert isinstance(payload["metrics"], list)
     assert isinstance(payload["entries"], list)
-    assert len(payload["metrics"]) >= 3
-    assert len(payload["entries"]) >= 2
-    assert payload["entries"][0]["title"]
+    assert len(payload["metrics"]) == 2
+    assert len(payload["entries"]) == 1
+    assert payload["entries"][0]["title"] == "Persisted source test"
+    assert payload["entries"][0]["site"] == "Test site"

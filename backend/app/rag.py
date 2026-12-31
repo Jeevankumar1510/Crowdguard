@@ -1,13 +1,24 @@
 import io
+import hashlib
 import os
 import re
+import time
 import uuid
-from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from httpx import HTTPError
+from pydantic import BaseModel, Field
+from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import ApiException, ResponseHandlingException
+from qdrant_client.models import Distance, PointStruct, VectorParams
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.config import get_settings
+from app.database import SessionLocal
+from app.models import SafetyDocument, SafetyDocumentChunk
 
 try:
     from pypdf import PdfReader
@@ -18,16 +29,6 @@ try:
     from docx import Document as DocxDocument
 except Exception:  # pragma: no cover
     DocxDocument = None
-
-try:
-    from qdrant_client import QdrantClient
-    from qdrant_client.models import Distance, PointStruct, VectorParams
-except Exception:  # pragma: no cover
-    QdrantClient = None
-    Distance = None
-    PointStruct = None
-    VectorParams = None
-
 
 TOKEN_RE = re.compile(r"[a-z0-9]+(?:['-][a-z0-9]+)?")
 
@@ -45,8 +46,8 @@ class RAGChunk:
 
 
 class KnowledgeSearchRequest(BaseModel):
-    query: str
-    limit: int = 5
+    query: str = Field(min_length=1, max_length=2048)
+    limit: int = Field(default=5, ge=1, le=20)
 
 
 class KnowledgeSearchResult(BaseModel):
@@ -61,31 +62,184 @@ class KnowledgeSearchResult(BaseModel):
 
 
 class HybridRAGIndex:
+    vector_size = 384
+
     def __init__(self) -> None:
-        self.chunks: list[RAGChunk] = []
-        self.documents: dict[str, str] = {}
-        self.qdrant_client: Any | None = None
+        settings = get_settings()
         self.qdrant_collection = os.getenv("QDRANT_COLLECTION", "crowdguard_knowledge")
-        self._initialize_qdrant()
+        self.embedding_model = settings.embedding_model
+        self.qdrant_client = (
+            QdrantClient(location=":memory:")
+            if settings.environment == "test"
+            else QdrantClient(url=settings.qdrant_url, api_key=os.getenv("QDRANT_API_KEY"))
+        )
+        self._embedding_model: Any | None = None
 
-    def _initialize_qdrant(self) -> None:
-        if QdrantClient is None or not os.getenv("QDRANT_URL"):
-            self.qdrant_client = None
-            return
+    @property
+    def encoder(self) -> Any:
+        if self._embedding_model is None:
+            if get_settings().environment == "test":
+                self._embedding_model = "test"
+            else:
+                from fastembed import TextEmbedding
+
+                self._embedding_model = TextEmbedding(model_name=self.embedding_model)
+        return self._embedding_model
+
+    def _embed(self, text: str) -> list[float]:
+        if get_settings().environment == "test":
+            values = [0.0] * self.vector_size
+            for token in TOKEN_RE.findall(text.casefold()):
+                digest = hashlib.sha256(token.encode("utf-8")).digest()
+                index = int.from_bytes(digest[:4], "big") % self.vector_size
+                values[index] += 1.0 if digest[4] & 1 else -1.0
+            magnitude = sum(value * value for value in values) ** 0.5
+            return [value / magnitude for value in values] if magnitude else values
+        return next(iter(self.encoder.embed([text]))).tolist()
+
+    def initialize(self) -> None:
+        for attempt in range(30):
+            try:
+                collection_exists = self.qdrant_client.collection_exists(self.qdrant_collection)
+                break
+            except (ApiException, ResponseHandlingException, HTTPError):
+                if attempt == 29:
+                    raise
+                time.sleep(1)
+        if not collection_exists:
+            self.qdrant_client.create_collection(
+                collection_name=self.qdrant_collection,
+                vectors_config=VectorParams(size=self.vector_size, distance=Distance.COSINE),
+            )
+        session = SessionLocal()
         try:
-            self.qdrant_client = QdrantClient(url=os.getenv("QDRANT_URL"), api_key=os.getenv("QDRANT_API_KEY"))
-            self.qdrant_client.get_collection(self.qdrant_collection)
-        except Exception:
-            self.qdrant_client = None
+            chunks = session.query(SafetyDocumentChunk).all()
+            if chunks:
+                self.qdrant_client.upsert(
+                    collection_name=self.qdrant_collection,
+                    points=[
+                        PointStruct(
+                            id=chunk.id,
+                            vector=self._embed(chunk.text),
+                            payload={"chunk_id": chunk.id},
+                        )
+                        for chunk in chunks
+                    ],
+                    wait=True,
+                )
+        finally:
+            session.close()
 
-    def ingest_text(self, document_name: str, content: str, source_path: str, section: str = "overview") -> list[RAGChunk]:
+    def health(self) -> dict[str, object]:
+        session = SessionLocal()
+        try:
+            document_count = session.query(SafetyDocument).count()
+            chunk_count = session.query(SafetyDocumentChunk).count()
+            return {
+                "ready": self.qdrant_client.collection_exists(self.qdrant_collection),
+                "document_count": document_count,
+                "chunk_count": chunk_count,
+            }
+        finally:
+            session.close()
+
+    def ingest_text(
+        self,
+        document_name: str,
+        content: str,
+        source_path: str,
+        section: str = "overview",
+    ) -> list[RAGChunk]:
         text = content.strip()
         if not text:
             return []
         chunks = self._chunk_text(document_name, text, source_path, section)
-        self.chunks.extend(chunks)
-        self.documents[document_name] = source_path
+        checksum = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        previous_chunk_ids: list[str] = []
+        session = SessionLocal()
+        try:
+            document = session.query(SafetyDocument).filter(SafetyDocument.title == document_name).first()
+            if document is not None and document.checksum == checksum:
+                return self._load_document_chunks(session, document_name)
+            if document is None:
+                document = SafetyDocument(
+                    title=document_name,
+                    source=source_path,
+                    checksum=checksum,
+                    created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                )
+                session.add(document)
+            else:
+                previous_chunk_ids = [
+                    chunk_id
+                    for (chunk_id,) in session.query(SafetyDocumentChunk.id)
+                    .filter(SafetyDocumentChunk.document_name == document_name)
+                    .all()
+                ]
+                document.source = source_path
+                document.checksum = checksum
+                document.created_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                session.query(SafetyDocumentChunk).filter(
+                    SafetyDocumentChunk.document_name == document_name
+                ).delete(synchronize_session=False)
+            session.add_all(
+                [
+                    SafetyDocumentChunk(
+                        id=chunk.id,
+                        document_name=chunk.document_name,
+                        source_path=chunk.source_path,
+                        chunk_index=chunk.chunk_index,
+                        section=chunk.section,
+                        page=chunk.page,
+                        text=chunk.text,
+                    )
+                    for chunk in chunks
+                ]
+            )
+            session.commit()
+        except SQLAlchemyError:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+        if previous_chunk_ids:
+            self.qdrant_client.delete(
+                collection_name=self.qdrant_collection,
+                points_selector=previous_chunk_ids,
+                wait=True,
+            )
+        self.qdrant_client.upsert(
+            collection_name=self.qdrant_collection,
+            points=[
+                PointStruct(
+                    id=chunk.id,
+                    vector=self._embed(chunk.text),
+                    payload={"chunk_id": chunk.id},
+                )
+                for chunk in chunks
+            ],
+            wait=True,
+        )
         return chunks
+
+    @staticmethod
+    def _load_document_chunks(session: Any, document_name: str) -> list[RAGChunk]:
+        return [
+            RAGChunk(
+                id=chunk.id,
+                document_name=chunk.document_name,
+                source_path=chunk.source_path,
+                chunk_index=chunk.chunk_index,
+                section=chunk.section,
+                page=chunk.page,
+                text=chunk.text,
+            )
+            for chunk in session.query(SafetyDocumentChunk)
+            .filter(SafetyDocumentChunk.document_name == document_name)
+            .order_by(SafetyDocumentChunk.chunk_index)
+            .all()
+        ]
 
     @staticmethod
     def _chunk_text(document_name: str, text: str, source_path: str, section: str = "overview") -> list[RAGChunk]:
@@ -105,7 +259,7 @@ class HybridRAGIndex:
                 continue
             chunks.append(
                 RAGChunk(
-                    id=f"{uuid.uuid4().hex[:12]}",
+                    id=uuid.uuid4().hex,
                     document_name=document_name,
                     source_path=source_path,
                     chunk_index=index,
@@ -116,71 +270,43 @@ class HybridRAGIndex:
             )
         return chunks
 
-    @staticmethod
-    def _keyword_tokens(value: str) -> list[str]:
-        return TOKEN_RE.findall(value.lower())
-
-    @staticmethod
-    def _build_vector(query: str, chunk: RAGChunk) -> float:
-        query_tokens = Counter(HybridRAGIndex._keyword_tokens(query))
-        chunk_tokens = Counter(HybridRAGIndex._keyword_tokens(chunk.text))
-        if not query_tokens or not chunk_tokens:
-            return 0.0
-        numerator = sum(query_tokens[token] * chunk_tokens[token] for token in set(query_tokens) & set(chunk_tokens))
-        denom_left = sum(value * value for value in query_tokens.values()) ** 0.5
-        denom_right = sum(value * value for value in chunk_tokens.values()) ** 0.5
-        if denom_left == 0 or denom_right == 0:
-            return 0.0
-        return numerator / (denom_left * denom_right)
-
-    @staticmethod
-    def _bm25_score(query: str, chunk: RAGChunk) -> float:
-        query_terms = HybridRAGIndex._keyword_tokens(query)
-        if not query_terms:
-            return 0.0
-        doc_terms = HybridRAGIndex._keyword_tokens(chunk.text)
-        if not doc_terms:
-            return 0.0
-        doc_freq = Counter(doc_terms)
-        total_terms = max(1, len(doc_terms))
-        score = 0.0
-        for term in set(query_terms):
-            tf = doc_freq.get(term, 0)
-            if tf == 0:
-                continue
-            score += (tf / (total_terms + 1.0)) * (1.0 + (1.0 if term in query_terms else 0.0))
-        return score
-
     def retrieve(self, query: str, limit: int = 5) -> list[KnowledgeSearchResult]:
         if not query.strip():
             return []
-        limit = max(1, int(limit))
-
-        scored_chunks: list[tuple[float, RAGChunk]] = []
-        for chunk in self.chunks:
-            bm25 = self._bm25_score(query, chunk)
-            semantic = self._build_vector(query, chunk)
-            combined = bm25 + semantic
-            scored_chunks.append((combined, chunk))
-
-        ranked_chunks = sorted(scored_chunks, key=lambda item: item[0], reverse=True)
-
-        results: list[KnowledgeSearchResult] = []
-        for score, chunk in ranked_chunks[:limit]:
-            excerpt = chunk.text[:280]
-            results.append(
+        limit = min(20, max(1, int(limit)))
+        matches = self.qdrant_client.query_points(
+            collection_name=self.qdrant_collection,
+            query=self._embed(query),
+            limit=limit,
+            with_payload=True,
+        ).points
+        chunk_ids = [str(match.payload["chunk_id"]) for match in matches if match.payload and match.payload.get("chunk_id")]
+        if not chunk_ids:
+            return []
+        session = SessionLocal()
+        try:
+            chunks = {
+                chunk.id: chunk
+                for chunk in session.query(SafetyDocumentChunk)
+                .filter(SafetyDocumentChunk.id.in_(chunk_ids))
+                .all()
+            }
+            return [
                 KnowledgeSearchResult(
                     chunk_id=chunk.id,
                     document_name=chunk.document_name,
                     page=chunk.page,
                     section=chunk.section,
-                    excerpt=excerpt,
-                    score=round(score, 5),
+                    excerpt=chunk.text[:280],
+                    score=round(match.score, 5),
                     source=chunk.source_path,
                     citation_valid=bool(chunk.source_path),
                 )
-            )
-        return results
+                for match in matches
+                if (chunk := chunks.get(str(match.payload["chunk_id"]))) is not None
+            ]
+        finally:
+            session.close()
 
 
 def _split_by_window(text: str, chunk_size: int, overlap: int) -> list[str]:

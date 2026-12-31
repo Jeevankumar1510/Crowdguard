@@ -13,6 +13,6 @@ def test_operational_readiness_returns_data() -> None:
     assert payload["title"]
     assert isinstance(payload["metrics"], list)
     assert isinstance(payload["items"], list)
-    assert len(payload["metrics"]) >= 3
-    assert len(payload["items"]) >= 2
-    assert payload["items"][0]["area"]
+    assert payload["status"] == "partial"
+    assert len(payload["metrics"]) == 2
+    assert payload["items"][0]["area"] == "Camera inventory"

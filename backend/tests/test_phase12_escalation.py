@@ -12,6 +12,6 @@ def test_escalation_board_returns_action_cards() -> None:
     payload = response.json()
     assert payload["title"]
     assert isinstance(payload["escalations"], list)
-    assert len(payload["escalations"]) >= 2
-    assert payload["escalations"][0]["site"]
-    assert payload["escalations"][0]["owner"]
+    assert payload["status"] == "monitoring"
+    assert payload["escalations"]
+    assert any(item["site"] == "Test site" for item in payload["escalations"])

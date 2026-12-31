@@ -1,11 +1,17 @@
-import asyncio
 import os
 import uuid
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
+from app.database import SessionLocal
+from app.models import VideoProcessingJob as VideoProcessingJobRecord
+from redis import Redis
+from redis.exceptions import RedisError
+from rq import Queue
+from rq.job import Job
 
 try:
     import cv2  # type: ignore
@@ -18,6 +24,7 @@ except Exception:  # pragma: no cover - optional dependency
     YOLO = None
 
 settings = get_settings()
+logger = logging.getLogger("crowdguard.video")
 UPLOAD_ROOT = Path(__file__).resolve().parent.parent / "uploads"
 UPLOAD_ROOT.mkdir(exist_ok=True, parents=True)
 
@@ -50,9 +57,6 @@ class VideoProcessingJob:
     updated_at: str = ""
 
 
-JOB_STORE: dict[str, VideoProcessingJob] = {}
-
-
 def _job_payload(job: VideoProcessingJob) -> dict[str, Any]:
     return {
         "id": job.id,
@@ -80,18 +84,105 @@ def _stamp() -> str:
 
 
 def list_jobs() -> list[dict[str, Any]]:
-    return [_job_payload(job) for job in JOB_STORE.values()]
+    session = SessionLocal()
+    try:
+        records = session.query(VideoProcessingJobRecord).order_by(VideoProcessingJobRecord.created_at).all()
+        return [_job_payload(_record_to_job(record)) for record in records]
+    finally:
+        session.close()
 
 
 def latest_threat_detections(detector_name: str) -> list[dict[str, Any]]:
-    for job in reversed(list(JOB_STORE.values())):
-        if job.status == "completed" and detector_name in job.threat_detections:
-            return job.threat_detections[detector_name]
-    return []
+    session = SessionLocal()
+    try:
+        records = (
+            session.query(VideoProcessingJobRecord)
+            .filter(VideoProcessingJobRecord.status == "completed")
+            .order_by(VideoProcessingJobRecord.updated_at.desc())
+            .all()
+        )
+        for record in records:
+            detections = record.threat_detections.get(detector_name)
+            if detections:
+                return list(detections)
+        return []
+    finally:
+        session.close()
 
 
 def get_job(job_id: str) -> VideoProcessingJob | None:
-    return JOB_STORE.get(job_id)
+    session = SessionLocal()
+    try:
+        record = session.get(VideoProcessingJobRecord, job_id)
+        return _record_to_job(record) if record is not None else None
+    finally:
+        session.close()
+
+
+def _record_to_job(record: VideoProcessingJobRecord) -> VideoProcessingJob:
+    return VideoProcessingJob(
+        id=record.id,
+        filename=record.filename,
+        original_name=record.original_name,
+        status=record.status,
+        progress=record.progress,
+        message=record.message,
+        frames_total=record.frames_total,
+        frames_processed=record.frames_processed,
+        error=record.error,
+        stored_path=record.stored_path,
+        detections=record.detections or [],
+        threat_detections=record.threat_detections or {},
+        processing_mode=record.processing_mode,
+        created_at=record.created_at.isoformat(),
+        updated_at=record.updated_at.isoformat(),
+    )
+
+
+def _persist_job(job: VideoProcessingJob) -> None:
+    from datetime import datetime
+
+    session = SessionLocal()
+    try:
+        record = session.get(VideoProcessingJobRecord, job.id)
+        if record is None:
+            raise RuntimeError(f"Video job {job.id} is missing from persistent storage")
+        record.status = job.status
+        record.progress = job.progress
+        record.message = job.message
+        record.frames_total = job.frames_total
+        record.frames_processed = job.frames_processed
+        record.error = job.error
+        record.stored_path = job.stored_path
+        record.detections = job.detections
+        record.threat_detections = job.threat_detections
+        record.processing_mode = job.processing_mode
+        record.updated_at = datetime.fromisoformat(job.updated_at).replace(tzinfo=None)
+        session.commit()
+    finally:
+        session.close()
+
+
+def mark_video_job_failed(
+    rq_job: Job,
+    connection: Redis,
+    exc_type: type[BaseException],
+    exc_value: BaseException,
+    traceback: Any,
+) -> None:
+    if not rq_job.args:
+        logger.error("RQ video job %s failed without a database job id", rq_job.id)
+        return
+    job = get_job(str(rq_job.args[0]))
+    if job is None:
+        logger.error("RQ video job %s has no matching database record", rq_job.id)
+        return
+    job.status = "failed"
+    job.progress = 0
+    job.error = f"{exc_type.__name__}: {exc_value}"
+    job.message = "Worker execution failed"
+    job.updated_at = _stamp()
+    _persist_job(job)
 
 
 def estimate_video_frames(video_path: Path) -> int | None:
@@ -250,6 +341,8 @@ def _process_video_with_yolo(job: VideoProcessingJob, video_path: Path, model_pa
         if total_frames:
             job.progress = min(95, 20 + int(job.frames_processed / total_frames * 75))
         job.updated_at = _stamp()
+        if job.frames_processed % 25 == 0:
+            _persist_job(job)
 
     job.progress = 100
     job.status = "completed"
@@ -332,12 +425,15 @@ def _process_configured_threat_models(job: VideoProcessingJob, video_path: Path)
             )
 
 
-async def process_video_job(job_id: str) -> VideoProcessingJob:
-    job = JOB_STORE[job_id]
+def process_video_job(job_id: str) -> VideoProcessingJob:
+    job = get_job(job_id)
+    if job is None:
+        raise RuntimeError(f"Video job {job_id} is missing from persistent storage")
     job.status = "processing"
     job.progress = 5
     job.message = "validating video and detector configuration"
     job.updated_at = _stamp()
+    _persist_job(job)
 
     try:
         model_path, tracker_name = resolve_detector_config()
@@ -351,7 +447,7 @@ async def process_video_job(job_id: str) -> VideoProcessingJob:
             job.progress = 20
             job.message = "running configured specialized threat models"
             job.updated_at = _stamp()
-            await asyncio.to_thread(_process_configured_threat_models, job, video_path)
+            _process_configured_threat_models(job, video_path)
             job.frames_total = estimate_video_frames(video_path)
             job.frames_processed = job.frames_total or 0
             job.progress = 100
@@ -359,6 +455,7 @@ async def process_video_job(job_id: str) -> VideoProcessingJob:
             job.processing_mode = "threat_models"
             job.message = "Configured threat models completed; all detections require human review"
             job.updated_at = _stamp()
+            _persist_job(job)
             return job
 
         if model_path is None:
@@ -372,6 +469,7 @@ async def process_video_job(job_id: str) -> VideoProcessingJob:
             job.processing_mode = "synthetic"
             job.message = "Synthetic development observations; no model inference was performed"
             job.updated_at = _stamp()
+            _persist_job(job)
             return job
 
         if video_path is None:
@@ -379,10 +477,11 @@ async def process_video_job(job_id: str) -> VideoProcessingJob:
         job.progress = 20
         job.message = "running YOLO person detector and ByteTrack tracker"
         job.updated_at = _stamp()
-        await asyncio.to_thread(_process_video_with_yolo, job, video_path, model_path, tracker_name)
+        _process_video_with_yolo(job, video_path, model_path, tracker_name)
         job.updated_at = _stamp()
         if has_threat_model:
-            await asyncio.to_thread(_process_configured_threat_models, job, video_path)
+            _process_configured_threat_models(job, video_path)
+        _persist_job(job)
         return job
 
     except Exception as exc:  # pragma: no cover - exercise via tests with configured envs
@@ -391,16 +490,24 @@ async def process_video_job(job_id: str) -> VideoProcessingJob:
         job.message = "processing failed"
         job.progress = 0
         job.updated_at = _stamp()
+        _persist_job(job)
         return job
 
 
-async def enqueue_video_processing(filename: str, contents: bytes, content_type: str | None = None) -> VideoProcessingJob:
+class VideoQueueUnavailable(RuntimeError):
+    pass
+
+
+def enqueue_video_processing(filename: str, contents: bytes, content_type: str | None = None) -> VideoProcessingJob:
+    from datetime import datetime, timezone
+
     file_suffix = os.path.splitext(filename)[1].lower() or ".mp4"
     safe_name = os.path.basename(filename) or f"video-{uuid.uuid4().hex}{file_suffix}"
     unique_name = f"{uuid.uuid4().hex}{file_suffix}"
     stored_path = UPLOAD_ROOT / unique_name
     stored_path.write_bytes(contents)
 
+    now = datetime.now(timezone.utc)
     job = VideoProcessingJob(
         id=uuid.uuid4().hex[:12],
         filename=safe_name,
@@ -410,9 +517,52 @@ async def enqueue_video_processing(filename: str, contents: bytes, content_type:
         message="video received and queued for processing",
         stored_path=str(stored_path),
         processing_mode="live",
-        created_at=_stamp(),
-        updated_at=_stamp(),
+        created_at=now.isoformat(),
+        updated_at=now.isoformat(),
     )
-    JOB_STORE[job.id] = job
-    asyncio.create_task(process_video_job(job.id))
+    session = SessionLocal()
+    try:
+        session.add(
+            VideoProcessingJobRecord(
+                id=job.id,
+                filename=job.filename,
+                original_name=job.original_name,
+                status=job.status,
+                progress=job.progress,
+                message=job.message,
+                frames_total=job.frames_total,
+                frames_processed=job.frames_processed,
+                error=job.error,
+                stored_path=job.stored_path,
+                detections=job.detections,
+                threat_detections=job.threat_detections,
+                processing_mode=job.processing_mode,
+                created_at=now.replace(tzinfo=None),
+                updated_at=now.replace(tzinfo=None),
+            )
+        )
+        session.commit()
+    finally:
+        session.close()
+
+    try:
+        redis_connection = Redis.from_url(settings.redis_url, socket_connect_timeout=1, socket_timeout=1)
+        queue = Queue("video-processing", connection=redis_connection, default_timeout=24 * 60 * 60)
+        queue.enqueue_call(
+            process_video_job,
+            args=(job.id,),
+            job_id=job.id,
+            timeout=24 * 60 * 60,
+            result_ttl=0,
+            on_failure=mark_video_job_failed,
+        )
+    except RedisError as exc:
+        job.status = "failed"
+        job.error = "Video processing queue is unavailable"
+        job.message = "Unable to enqueue video for processing"
+        job.progress = 0
+        job.updated_at = _stamp()
+        _persist_job(job)
+        stored_path.unlink(missing_ok=True)
+        raise VideoQueueUnavailable(job.error) from exc
     return job
